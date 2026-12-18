@@ -1,9 +1,10 @@
 /**
  * rpiv-web-tools — body
  *
- * Provides `web_search` and `web_fetch` tools backed by configurable search
- * providers (Brave, Tavily, Serper, Exa), plus the `/web-tools`
- * slash command for provider and API key configuration.
+ * Provides `web_search` and `web_fetch` tools backed by the pluggable search
+ * providers registered in `providers/index.ts` (each implements
+ * `SearchProvider`; the `FullProvider` subset also exposes `fetch()`), plus
+ * the `/web-tools` slash command for provider and API key configuration.
  *
  * API key resolution precedence per provider (first wins):
  *   1. Per-provider environment variable (e.g. BRAVE_SEARCH_API_KEY, TAVILY_API_KEY)
@@ -27,7 +28,7 @@ import { validateGuidanceFields } from "@juicesharp/rpiv-config";
 import { Type } from "typebox";
 import { getConfigPath, readConfig, type WebToolsConfig, writeConfig } from "./providers/config.ts";
 import { createSearchProvider } from "./providers/factory.ts";
-import { fetchViaGenericHtml } from "./providers/fetch-helpers.ts";
+import { assertTextContentType, fetchViaGenericHtml, parseAndAssertHttpUrl } from "./providers/fetch-helpers.ts";
 import { PROVIDERS } from "./providers/index.ts";
 import { GITHUB_TOKEN_ENV_VAR, getActiveGitHubInterceptor, getInterceptors } from "./providers/interceptors/index.ts";
 import type { FetchResponse, FullProvider, ProviderMeta, SearchProvider, SearchResult } from "./providers/types.ts";
@@ -48,8 +49,6 @@ const FETCH_TEMP_DIR_PREFIX = "rpiv-fetch-";
 const FETCH_TEMP_FILE_NAME = "content.txt";
 
 const CONFIG_PATH = getConfigPath();
-
-const SUPPORTED_HTTP_PROTOCOLS = new Set(["http:", "https:"]);
 
 const WEB_TOOLS_COMMAND_NAME = "web-tools";
 const SHOW_FLAG = "--show";
@@ -97,11 +96,20 @@ export const DEFAULT_WEB_FETCH_GUIDELINES: string[] = [
 // API key resolution + masking
 // ---------------------------------------------------------------------------
 
-/** The provider's key from the environment: `envVar`, else `fallbackEnvVar`. */
-function envApiKey(meta: ProviderMeta): string | undefined {
+/** The provider's key from the environment: `envVar`, else `fallbackEnvVar`.
+ * Carries WHICH variable matched — the picker marker, `--show`, and the
+ * `/web-tools` prompt all owe the user the name, not just a masked value
+ * (a `ZHIPUAI_API_KEY` set by another tool for another purpose looks
+ * identical to a deliberate `ZAI_CN_API_KEY` once masked). */
+interface EnvApiKey {
+	value: string;
+	source: string;
+}
+
+function envApiKey(meta: ProviderMeta): EnvApiKey | undefined {
 	for (const name of [meta.envVar, meta.fallbackEnvVar]) {
 		const value = name ? process.env[name]?.trim() : undefined;
-		if (value) return value;
+		if (name && value) return { value, source: name };
 	}
 	return undefined;
 }
@@ -111,7 +119,7 @@ function resolveProviderApiKey(providerName: string, config: WebToolsConfig): st
 	if (!meta) return undefined;
 
 	const envKey = envApiKey(meta);
-	if (envKey) return envKey;
+	if (envKey) return envKey.value;
 
 	const configKey = config.apiKeys?.[providerName]?.trim();
 	if (configKey) return configKey;
@@ -121,6 +129,27 @@ function resolveProviderApiKey(providerName: string, config: WebToolsConfig): st
 	}
 
 	return undefined;
+}
+
+// Lazy migration of the pre-multi-provider config shape. The top-level
+// `apiKey` is Brave's: resolveProviderApiKey honours it as Brave's last
+// fallback, so it must survive EVERY save — including a save for a different
+// provider whose env-resolved key leaves nothing to write under
+// apiKeys[<selected>]. The delete used to run unconditionally while the
+// migration only happened when Brave itself was the selection, so switching
+// away from Brave on the legacy shape dropped the credential. An existing
+// apiKeys.brave wins over the legacy value, mirroring the read-side order.
+function migrateLegacyApiKey(config: WebToolsConfig): WebToolsConfig {
+	const legacy = config.apiKey?.trim();
+	if (!legacy) return config;
+	const { apiKey: _legacy, ...rest } = config;
+	return {
+		...rest,
+		apiKeys: {
+			...rest.apiKeys,
+			[LEGACY_TOP_LEVEL_KEY_PROVIDER]: rest.apiKeys?.[LEGACY_TOP_LEVEL_KEY_PROVIDER] ?? legacy,
+		},
+	};
 }
 
 // Generic per-provider base-URL resolution: env → config.baseUrls[name] →
@@ -247,42 +276,6 @@ function maskApiKey(key: string | undefined): string {
 function clampSearchResultCount(requested: number | undefined): number {
 	const value = requested ?? DEFAULT_SEARCH_RESULTS;
 	return Math.min(Math.max(value, MIN_SEARCH_RESULTS), MAX_SEARCH_RESULTS);
-}
-
-// ---------------------------------------------------------------------------
-// URL guard
-// ---------------------------------------------------------------------------
-
-function isPrivateOrLoopbackHostname(hostname: string): boolean {
-	const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-	if (h === "localhost" || h.endsWith(".localhost")) return true;
-	// IPv6 loopback / unspecified / link-local / unique-local
-	if (h === "::1" || h === "::" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd")) return true;
-	// IPv4 literals
-	const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-	if (!v4) return false;
-	const [a, b] = [Number(v4[1]), Number(v4[2])];
-	if (a === 0 || a === 127 || a === 10) return true; // 0.0.0.0/8, loopback, RFC1918
-	if (a === 169 && b === 254) return true; // link-local (incl. AWS metadata 169.254.169.254)
-	if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16.0.0/12
-	if (a === 192 && b === 168) return true; // RFC1918 192.168.0.0/16
-	return false;
-}
-
-function parseAndAssertHttpUrl(raw: string): URL {
-	let parsed: URL;
-	try {
-		parsed = new URL(raw);
-	} catch {
-		throw new Error(`Invalid URL: ${raw}`);
-	}
-	if (!SUPPORTED_HTTP_PROTOCOLS.has(parsed.protocol)) {
-		throw new Error(`Unsupported URL protocol: ${parsed.protocol}. Only http and https are supported.`);
-	}
-	if (isPrivateOrLoopbackHostname(parsed.hostname)) {
-		throw new Error(`Refusing to fetch private/loopback address: ${parsed.hostname}`);
-	}
-	return parsed;
 }
 
 // ---------------------------------------------------------------------------
@@ -478,10 +471,12 @@ export function registerWebFetchTool(pi: ExtensionAPI): void {
 			//   1. URL interceptors (currently just GitHub) — opt-in URL specialists
 			//      that handle their own host pattern. Cheap-reject to null for
 			//      unrelated URLs; empty chain (interceptor disabled) is a no-op.
-			//   2. Provider's native fetch — full providers (Tavily, Exa, Jina,
-			//      Firecrawl, Ollama) have vendor endpoints worth using.
-			//   3. Generic HTML fallback — for search-only providers (Brave, Serper,
-			//      SearXNG) or any provider that doesn't carry a `fetch` method.
+			//   2. Provider's native fetch — full providers
+			//      (`SearchProvider & FetchProvider`) have vendor endpoints worth
+			//      using.
+			//   3. Generic HTML fallback — for search-only providers (implementing
+			//      `SearchProvider` only) or any provider that doesn't carry a
+			//      `fetch` method.
 			let fetchResponse: FetchResponse | undefined;
 			for (const interceptor of getInterceptors()) {
 				const r = await interceptor.intercept(url, { raw, signal });
@@ -496,6 +491,12 @@ export function registerWebFetchTool(pi: ExtensionAPI): void {
 			if (!fetchResponse) {
 				fetchResponse = await fetchViaGenericHtml(url, raw, signal);
 			}
+			// Post-dispatch text guard: tiers 1-2 (interceptor / native fetch) bypass fetchViaGenericHtml's in-helper check, so the deny-list must run here too.
+			// Deny-list-only by contract — absence is NOT rejection: a missing/empty contentType passes (`?? ""`). Tier-3 upstreams
+			// legitimately omit the header, and non-HTML non-binary types (application/json, application/xml) flow through
+			// fetchViaGenericHtml, so an allow-list at this all-tiers chokepoint would regress them. Every in-tree tier-1/2 producer
+			// hard-codes a text/* type (providers/interceptors/github.ts, providers/*.ts). Pinned by the header-less test in index.test.ts.
+			assertTextContentType(fetchResponse.contentType ?? "");
 			const { text: bodyText, title, contentType, contentLength } = fetchResponse;
 
 			const truncation = truncateHead(bodyText, {
@@ -576,9 +577,12 @@ function formatShowConfigMessage(current: WebToolsConfig): string {
 		const envKey = envApiKey(meta);
 		const configKey = current.apiKeys?.[meta.name]?.trim();
 		const legacyKey = meta.name === LEGACY_TOP_LEVEL_KEY_PROVIDER ? current.apiKey?.trim() : undefined;
-		const resolved = envKey ?? configKey ?? legacyKey;
+		const resolved = envKey?.value ?? configKey ?? legacyKey;
+		// Name the variable that resolved: `ZAI_CN_API_KEY` and its
+		// `ZHIPUAI_API_KEY` fallback are indistinguishable once masked.
+		const envPart = envKey ? `${envKey.source}=${maskApiKey(envKey.value)}` : UNSET_LABEL;
 		lines.push(
-			`  ${meta.name}: ${maskApiKey(resolved)} (env: ${maskApiKey(envKey)}, config: ${maskApiKey(configKey ?? legacyKey)})`,
+			`  ${meta.name}: ${maskApiKey(resolved)} (env: ${envPart}, config: ${maskApiKey(configKey ?? legacyKey)})`,
 		);
 	}
 
@@ -678,15 +682,19 @@ export function registerWebSearchConfigCommand(pi: ExtensionAPI): void {
 					ctx.ui.notify("Web search config unchanged", "info");
 					return;
 				}
-				const toSave: WebToolsConfig = {
-					...current,
+				// Re-read right before the write: `current` is a snapshot taken before
+				// the awaited prompts, and saveJsonConfig overwrites the whole file —
+				// spreading a stale snapshot would silently drop anything a second
+				// session saved in the meantime.
+				const fresh = loadConfig();
+				const toSave = migrateLegacyApiKey({
+					...fresh,
 					provider: selectedProvider,
 					...(result.baseUrl !== undefined && {
-						baseUrls: { ...current.baseUrls, [selectedProvider]: result.baseUrl },
+						baseUrls: { ...fresh.baseUrls, [selectedProvider]: result.baseUrl },
 					}),
-					...(result.apiKey ? { apiKeys: { ...current.apiKeys, [selectedProvider]: result.apiKey } } : {}),
-				};
-				delete (toSave as { apiKey?: string }).apiKey;
+					...(result.apiKey ? { apiKeys: { ...fresh.apiKeys, [selectedProvider]: result.apiKey } } : {}),
+				});
 				if (!saveConfig(toSave)) {
 					ctx.ui.notify(
 						`Failed to save ${selectedMeta.label} config to ${CONFIG_PATH} — disk write failed`,
@@ -707,9 +715,20 @@ export function registerWebSearchConfigCommand(pi: ExtensionAPI): void {
 			const existingKey =
 				current.apiKeys?.[selectedProvider] ??
 				(selectedProvider === LEGACY_TOP_LEVEL_KEY_PROVIDER ? current.apiKey : undefined);
+			// An env-resolved key is real configuration too — the picker already marks
+			// the provider "(configured)" on its strength — so Enter must be able to
+			// keep one. It is also the credential that RUNS: resolveProviderApiKey
+			// returns the env key before ever consulting apiKeys, so the prompt leads
+			// with it (the read side's order) and never advertises a typed key as the
+			// one that will be used while the variable is set.
+			const envKey = envApiKey(selectedMeta);
 			const input = await ctx.ui.input(
 				`${selectedMeta.label} API key`,
-				existingKey ? `Press Enter to keep current (${maskApiKey(existingKey)}), or type new key` : "...",
+				envKey
+					? `${envKey.source} is set (${maskApiKey(envKey.value)}) and takes priority at runtime. Press Enter to keep using it, or type a key to store in config for when ${envKey.source} is unset`
+					: existingKey
+						? `Press Enter to keep current (${maskApiKey(existingKey)}), or type new key`
+						: "...",
 			);
 
 			if (input === undefined || input === null) {
@@ -718,18 +737,27 @@ export function registerWebSearchConfigCommand(pi: ExtensionAPI): void {
 			}
 
 			const trimmed = input.trim();
-			const keyToWrite = trimmed || existingKey;
-			if (!keyToWrite) {
+			// Re-read right before the write: `current` is a snapshot taken before
+			// two awaited prompts, and saveJsonConfig overwrites the whole file —
+			// spreading a stale snapshot would silently drop anything a second
+			// session saved in the meantime. Only the fields this command owns
+			// (provider, apiKeys[<selected>]) are layered on the fresh read, so a
+			// key another session stored for this provider is kept, not clobbered.
+			const fresh = loadConfig();
+			const freshExistingKey =
+				fresh.apiKeys?.[selectedProvider] ??
+				(selectedProvider === LEGACY_TOP_LEVEL_KEY_PROVIDER ? fresh.apiKey : undefined);
+			const keyToWrite = trimmed || freshExistingKey;
+			if (!keyToWrite && !envKey) {
 				ctx.ui.notify("Web search config unchanged", "info");
 				return;
 			}
 
-			const toSave: WebToolsConfig = {
-				...current,
+			const toSave = migrateLegacyApiKey({
+				...fresh,
 				provider: selectedProvider,
-				apiKeys: { ...current.apiKeys, [selectedProvider]: keyToWrite },
-			};
-			delete (toSave as { apiKey?: string }).apiKey;
+				...(keyToWrite && { apiKeys: { ...fresh.apiKeys, [selectedProvider]: keyToWrite } }),
+			});
 			if (!saveConfig(toSave)) {
 				// Don't lie about persistence — a "Saved …" message followed by an
 				// auth error on the next web_search would point the user at the
@@ -741,10 +769,23 @@ export function registerWebSearchConfigCommand(pi: ExtensionAPI): void {
 				return;
 			}
 			refreshWebSearchSchema(pi);
+			// The notify names the credential that will actually run: when an env
+			// key is set it stays active even after a key is typed, so a bare
+			// "Saved" would describe a key the runtime never reads.
 			ctx.ui.notify(
 				trimmed
-					? `Saved ${selectedMeta.label} API key to ${CONFIG_PATH}`
-					: `Active provider set to ${selectedMeta.label}; existing key kept`,
+					? `Saved ${selectedMeta.label} API key to ${CONFIG_PATH}${
+							envKey
+								? `; ${envKey.source} (${maskApiKey(envKey.value)}) stays the active credential until it is unset`
+								: ""
+						}`
+					: `Active provider set to ${selectedMeta.label}; ${
+							envKey
+								? `using ${maskApiKey(envKey.value)} from the environment (${envKey.source})${
+										keyToWrite ? "; existing config key kept for when it is unset" : ""
+									}`
+								: "existing key kept"
+						}`,
 				"info",
 			);
 		},

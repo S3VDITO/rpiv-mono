@@ -1,8 +1,9 @@
 /**
- * Shared fetch helpers — HTTP client, content-type guards, and HTML-to-text
- * extraction used by providers that wrap the built-in pipeline (Brave, Serper,
- * SearXNG). `fetchViaGenericHtml` is the one-stop entry point those providers
- * delegate their `fetch()` method to.
+ * Shared fetch helpers — HTTP client, content-type guards, the URL guard, and
+ * HTML-to-text extraction implementing the generic-HTML fetch tier.
+ * `fetchViaGenericHtml` is the one-stop entry point the orchestrator's third
+ * dispatch tier calls for search-only providers (implementing `SearchProvider`
+ * only, so carrying no `fetch()` method).
  */
 
 import type { FetchResponse } from "./types.ts";
@@ -79,13 +80,56 @@ export function extractTitle(html: string): string | undefined {
 // ---------------------------------------------------------------------------
 
 export function isHtmlContentType(contentType: string): boolean {
-	return contentType.includes(HTML_CONTENT_TYPE_TOKEN);
+	// Same spec rule as assertTextContentType: media types are case-insensitive,
+	// so a vendor-emitted `Text/HTML` extracts exactly like `text/html`.
+	return contentType.toLowerCase().includes(HTML_CONTENT_TYPE_TOKEN);
 }
 
 export function assertTextContentType(contentType: string): void {
-	if (BINARY_CONTENT_TYPE_PREFIXES.some((prefix) => contentType.includes(prefix))) {
+	// HTTP content-type values are case-insensitive per spec — normalize before
+	// matching so a vendor-emitted `Image/jpeg` rejects exactly like `image/jpeg`.
+	const normalized = contentType.toLowerCase();
+	if (BINARY_CONTENT_TYPE_PREFIXES.some((prefix) => normalized.includes(prefix))) {
 		throw new Error(`Unsupported content type: ${contentType}. web_fetch supports text pages only.`);
 	}
+}
+
+// ---------------------------------------------------------------------------
+// URL guard (SSRF)
+// ---------------------------------------------------------------------------
+
+const SUPPORTED_HTTP_PROTOCOLS = new Set(["http:", "https:"]);
+
+function isPrivateOrLoopbackHostname(hostname: string): boolean {
+	const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+	if (h === "localhost" || h.endsWith(".localhost")) return true;
+	// IPv6 loopback / unspecified / link-local / unique-local
+	if (h === "::1" || h === "::" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd")) return true;
+	// IPv4 literals
+	const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+	if (!v4) return false;
+	const [a, b] = [Number(v4[1]), Number(v4[2])];
+	if (a === 0 || a === 127 || a === 10) return true; // 0.0.0.0/8, loopback, RFC1918
+	if (a === 169 && b === 254) return true; // link-local (incl. AWS metadata 169.254.169.254)
+	if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16.0.0/12
+	if (a === 192 && b === 168) return true; // RFC1918 192.168.0.0/16
+	return false;
+}
+
+export function parseAndAssertHttpUrl(raw: string): URL {
+	let parsed: URL;
+	try {
+		parsed = new URL(raw);
+	} catch {
+		throw new Error(`Invalid URL: ${raw}`);
+	}
+	if (!SUPPORTED_HTTP_PROTOCOLS.has(parsed.protocol)) {
+		throw new Error(`Unsupported URL protocol: ${parsed.protocol}. Only http and https are supported.`);
+	}
+	if (isPrivateOrLoopbackHostname(parsed.hostname)) {
+		throw new Error(`Refusing to fetch private/loopback address: ${parsed.hostname}`);
+	}
+	return parsed;
 }
 
 // ---------------------------------------------------------------------------
@@ -105,6 +149,21 @@ export async function fetchUrlOrThrow(url: string, signal: AbortSignal | undefin
 	if (!res.ok) {
 		throw new Error(`HTTP ${res.status} ${res.statusText} for ${url}`);
 	}
+	// `redirect: "follow"` lets a public host 30x to a private address that the
+	// caller's pre-dispatch check never saw — the guard runs on the literal the
+	// model supplied, not on where the vendor's server sent us. Re-run it on the
+	// FINAL url so a redirect to loopback/RFC1918/link-local is refused before
+	// any byte of the body is read. The error names the original URL so the
+	// model learns which request was redirected, not just where it landed.
+	// (A hand-constructed Response carries an empty `url`; only a real fetch
+	// populates it, and only a real fetch can have followed a redirect.)
+	if (res.url) {
+		try {
+			parseAndAssertHttpUrl(res.url);
+		} catch (error) {
+			throw new Error(`Refusing redirect from ${url}: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
 	return res;
 }
 
@@ -120,10 +179,11 @@ export async function extractBodyAsText(
 	return { text: body };
 }
 
-// One-stop fetch helper for providers that have no native fetch endpoint
-// (Brave/Serper/SearXNG). Bundles the quartet — fetchUrlOrThrow →
-// content-type assertion → body extraction → FetchResponse envelope — so
-// providers collapse to a single delegating call.
+// One-stop fetch helper for providers that have no native fetch endpoint —
+// i.e. search-only providers (`SearchProvider` without `fetch()`). Bundles
+// the quartet — fetchUrlOrThrow → content-type assertion → body extraction →
+// FetchResponse envelope — so the orchestrator's fallback tier collapses to
+// a single call.
 export async function fetchViaGenericHtml(url: string, raw: boolean, signal?: AbortSignal): Promise<FetchResponse> {
 	const res = await fetchUrlOrThrow(url, signal);
 	const contentType = res.headers.get("content-type") ?? "";

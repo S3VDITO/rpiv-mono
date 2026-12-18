@@ -104,7 +104,9 @@ Description: *Configure the search provider and API key used by `web_search`*.
 Running it with no arguments opens a provider picker (active provider first with
 `✓`, already-configured providers suffixed `(configured)`), then prompts for
 that provider's API key. Pressing Enter on an empty input keeps the existing key
-while still persisting the provider switch. SearXNG and Ollama drive their own
+while still persisting the provider switch — including a key resolved from an
+environment variable, in which case nothing is written to the config file.
+SearXNG and Ollama drive their own
 flow instead: base URL first, then the optional key.
 
 The command requires an interactive session; without one it reports
@@ -131,7 +133,7 @@ Any other argument is ignored and falls through to the interactive picker.
 | --- | --- |
 | `XDG_CONFIG_HOME` | Config directory root; must be absolute or `~`-prefixed, else ignored |
 | `WEB_SEARCH_PROVIDER` | Pins the active provider above the config file |
-| `BRAVE_SEARCH_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `YOUCOM_API_KEY` (or `YDC_API_KEY`), `JINA_API_KEY`, `FIRECRAWL_API_KEY`, `PERPLEXITY_API_KEY`, `SEARXNG_API_KEY`, `OLLAMA_API_KEY` | Per-provider keys; win over `apiKeys.<provider>` |
+| `BRAVE_SEARCH_API_KEY`, `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `YOUCOM_API_KEY` (or `YDC_API_KEY`), `JINA_API_KEY`, `FIRECRAWL_API_KEY`, `PERPLEXITY_API_KEY`, `ZAI_API_KEY`, `ZAI_CN_API_KEY` (or `ZHIPUAI_API_KEY`), `SEARXNG_API_KEY`, `OLLAMA_API_KEY` | Per-provider keys; win over `apiKeys.<provider>` |
 | `SEARXNG_URL`, `OLLAMA_HOST` | Self-hosted base URLs; win over `baseUrls.<provider>` |
 | `GITHUB_TOKEN` | Read only to display it masked in `/web-tools --show`; GitHub auth itself flows through `gh` |
 

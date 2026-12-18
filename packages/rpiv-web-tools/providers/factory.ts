@@ -9,16 +9,13 @@ import { SerperProvider } from "./serper.ts";
 import { TavilyProvider } from "./tavily.ts";
 import type { FullProvider, SearchProvider } from "./types.ts";
 import { YouComProvider } from "./youcom.ts";
+import { ZaiCnProvider, ZaiProvider } from "./zai.ts";
 
 export interface ProviderCredentials {
 	apiKey?: string;
 	baseUrl?: string;
 }
 
-// The return union mirrors the role split: Brave/Serper/SearXNG are search-
-// only (SearchProvider); the other five expose native fetch endpoints too
-// (FullProvider). Consumers narrow with `"fetch" in provider` when they need
-// to dispatch on capability.
 export function createSearchProvider(name: string, creds: ProviderCredentials): SearchProvider | FullProvider {
 	const apiKey = creds.apiKey ?? "";
 	switch (name) {
@@ -38,6 +35,10 @@ export function createSearchProvider(name: string, creds: ProviderCredentials): 
 			return new FirecrawlProvider(apiKey);
 		case "perplexity":
 			return new PerplexityProvider(apiKey);
+		case "zai":
+			return new ZaiProvider(apiKey);
+		case "zai-cn":
+			return new ZaiCnProvider(apiKey);
 		case "searxng":
 			return new SearxngProvider({ apiKey: creds.apiKey, baseUrl: creds.baseUrl ?? "" });
 		case "ollama":

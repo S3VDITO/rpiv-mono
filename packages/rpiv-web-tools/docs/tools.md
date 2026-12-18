@@ -47,7 +47,7 @@ When the provider returns zero results, the envelope collapses to
 | Condition | Message shape |
 | --- | --- |
 | Resolved provider has no key | `EXA_API_KEY is not set. Run /web-tools to configure, or export the env var.` |
-| Unknown provider name | `Unknown web_search provider: "<name>". Valid providers: brave, tavily, serper, exa, youcom, jina, firecrawl, perplexity, searxng, ollama.` |
+| Unknown provider name | `Unknown web_search provider: "<name>". Valid providers: brave, tavily, serper, exa, youcom, jina, firecrawl, perplexity, zai, zai-cn, searxng, ollama.` |
 | Provider API returns non-2xx | vendor-specific, with the status code |
 
 ### Per-call `provider` override
@@ -120,14 +120,14 @@ The text content is prefixed with a header block before the body:
    empty when the interceptor is disabled. See
    [github-interceptor.md](github-interceptor.md).
 2. **The active provider's native fetch** — Tavily, Exa, You.com, Jina,
-   Firecrawl and Ollama carry vendor extraction endpoints.
+   Firecrawl, Z.AI (GLM) and Ollama carry vendor extraction endpoints.
 3. **The built-in HTTP + HTML-to-text pipeline** — used for search-only
-   providers (Brave, Serper, Perplexity, SearXNG) and whenever the active
-   provider has no `fetch` method. This path needs no API key at all, so
-   `web_fetch` still works when the active provider is an unkeyed search-only
-   backend. An unkeyed extraction provider (Tavily, Exa, You.com, Jina,
-   Firecrawl) throws instead, because its native fetch runs first and never
-   reaches this tier.
+   providers (Brave, Serper, Perplexity, Z.AI (GLM, CN), SearXNG) and whenever
+   the active provider has no `fetch` method. This path needs no API key at
+   all, so `web_fetch` still works when the active provider is an unkeyed
+   search-only backend. An unkeyed extraction provider (Tavily, Exa, You.com,
+   Jina, Firecrawl, Z.AI (GLM)) throws instead, because its native fetch runs
+   first and never reaches this tier.
 
 `raw: true` is honoured by tier 3 (raw response instead of extracted text).
 Extraction providers always return their own parsed text.
@@ -163,10 +163,13 @@ Refusals surface as `Refusing to fetch private/loopback address: <host>`. The
 guard runs **before** the interceptor chain, so a private host cannot bypass it
 via a github.com-shaped path.
 
-The guard is **host-literal only** — it does not resolve DNS and does not
-validate redirects. A public hostname that resolves to a private IP, or a public
-URL that 302-redirects to one, still reaches the target. For untrusted
-automation environments, layer an egress proxy or firewall on top.
+The guard is **host-literal only** — it does not resolve DNS. A public hostname
+that resolves to a private IP still reaches the target; for untrusted
+automation environments, layer an egress proxy or firewall on top. Redirects
+**are** covered: the generic HTTP tier re-runs the guard on the final URL after
+`fetch` has followed the chain (`redirect: "follow"`), so a public URL that 302s
+to a private address is refused with `Refusing redirect from <original>: …`
+before any body byte is read.
 
 The guard applies to URLs `web_fetch` retrieves on the model's behalf, not to
 provider endpoints: a `SEARXNG_URL` or `OLLAMA_HOST` pointing at

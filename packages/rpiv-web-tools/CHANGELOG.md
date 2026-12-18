@@ -7,6 +7,103 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Z.AI (GLM) and Z.AI (GLM, CN) search providers.** Two new `zai` backends
+  for Z.AI's web-search API. `zai` talks to the global endpoint
+  (`https://api.z.ai/api`, search engine `search-prime`) and is configured with
+  a pay-as-you-go key from chat.z.ai via `ZAI_API_KEY`; `zai-cn` talks to the
+  China-market endpoint (`https://open.bigmodel.cn/api`, search engine
+  `search_pro`) and is configured with a key from bigmodel.cn via
+  `ZAI_CN_API_KEY`. The two markets' keys do not interchange — a key from the
+  other market, including Z.AI Coding-Plan keys, is not entitled for web search
+  and fails with an authentication error. `web_fetch` on `zai` uses Z.AI's
+  native reader endpoint and returns markdown; `zai-cn` ships search-only, so
+  its `web_fetch` falls through to the built-in HTTP + HTML-to-text pipeline
+  (honours `raw`).
+- **`ZHIPUAI_API_KEY` works as a fallback key for `zai-cn`** — the official
+  zhipuai SDK's documented default for exactly these `open.bigmodel.cn`
+  credentials, read when `ZAI_CN_API_KEY` is unset (same chain as You.com's
+  `YDC_API_KEY`).
+- **Z.AI strict response envelopes.** A 2xx body that is not JSON or is a
+  literal `null`, a `search_result` that is missing or not an array, rows that
+  are null or primitive, and `title`/`link`/`content` row fields (or the
+  reader's `content`) that are not strings all throw deterministic labeled
+  shape-drift errors instead of leaking a bare `SyntaxError`/`TypeError`,
+  echoing a success status, or coercing silently. Non-2xx bodies are bounded
+  at 2k characters before they are embedded in an error.
+- **Z.AI payload budgets.** Search snippets truncate at 300 characters and
+  reader content at 1M characters (Exa's snippet/fetch budgets — the GLM wire
+  carries no size knob), so an oversized GLM response cannot flow unbounded
+  into the `web_search` envelope, which has no truncate-then-spill defense.
+  When the reader cap fires, a truncation marker is prepended to the content
+  so it survives the orchestrator's inline `truncateHead` window: the inline
+  result and the spill file both say the tail was dropped.
+- **`/web-tools` Enter keeps an env-resolved key.** Selecting a provider whose
+  key comes from an environment variable and pressing Enter on the empty key
+  input now persists the provider switch without writing a config key —
+  previously the flow aborted as "unchanged" even though the picker had
+  marked the provider `(configured)`.
+- **`web_fetch` HTML extraction is content-type case-insensitive.** A
+  `Text/HTML` response is stripped to text exactly like `text/html`, matching
+  the binary deny-list's case-insensitive match.
+
+### Changed
+
+- Sync guidance, site tagline, README and npm cover art to the twelve-provider
+  roster (adds Z.AI tiles).
+- `web_fetch` runs the text-only content-type guard after every dispatch tier
+  (URL interceptor, native provider fetch, generic HTML fallback), not only
+  the generic fallback; the binary deny-list matches case-insensitively
+  (`Image/JPEG` rejects like `image/jpeg`).
+- The `/web-tools` docs fanout rule now discovers count-bearing prose via a
+  case-insensitive roster grep scoped to the roster-bearing trees, enumerates
+  the name-bearing surfaces the grep cannot read (`docs/tools.md` provider
+  lists, `docs/configuration.md` env-var table, `package.json` description and
+  keywords, cover PNG — the re-rasterize stays a manual step), and treats the
+  hard-coded test expectations as an edit surface. A new `docs/cover.test.ts`
+  fails CI when `docs/cover.svg` drifts from the provider registry — tile
+  count, tile labels in roster order, the aria-label/strip/footer count
+  words, and a geometry check that every tile sits inside the panel and the
+  viewBox (the 6×2 grid is full at twelve, so a 13th provider must re-lay out
+  the SVG rather than append to it); it pins the PNG's rasterizer dimensions
+  only.
+
+### Fixed
+
+- **`/web-tools` no longer drops the legacy top-level Brave key when saving a
+  different provider.** The lazy migration only ran when Brave itself was the
+  selection, while the legacy `apiKey` field was deleted on every save — so
+  switching to another provider (including via the new env-key Enter path)
+  silently removed the Brave credential. Every save now carries the legacy
+  value into `apiKeys.brave` before the field is dropped; an existing
+  `apiKeys.brave` still wins.
+- **`/web-tools` re-reads the config right before writing it.** The save used
+  to spread a snapshot taken before the awaited prompts, so a key another
+  session stored while the prompt was open was overwritten. Only the fields
+  the command owns (`provider`, `apiKeys[<selected>]`, the legacy migration)
+  are layered on the fresh read.
+- **`/web-tools` prompt and notify describe the credential that actually
+  runs.** Environment keys win over config at read time, so when one is set
+  the prompt leads with it (naming the variable) and the notify says it stays
+  active even after a key is typed — previously both described the config
+  key the runtime never consulted. The picker, `--show`, prompt and notify
+  now name **which** variable resolved (`ZAI_CN_API_KEY` vs its
+  `ZHIPUAI_API_KEY` fallback), not just a masked value.
+- **Z.AI user cancel is no longer reported as vendor shape drift.** An
+  `AbortError` raised while the 2xx body was still streaming was relabelled
+  as `unexpected response body (expected JSON)` and persisted in the
+  transcript as a vendor fault; it now propagates untouched, and genuine
+  parse failures carry the underlying error as `cause`.
+- **Z.AI truncation marker is part of the 1M budget, not on top of it**, and
+  search results are sliced to the caller's clamped `maxResults` client-side
+  (`count` is a request, not a contract). The missing-key error for `zai-cn`
+  names the `ZHIPUAI_API_KEY` fallback as well.
+- **`web_fetch` refuses redirects that land on a private address.** The
+  generic HTTP tier re-runs the SSRF guard on the final URL after
+  `redirect: "follow"`; a public URL that 302s to loopback/RFC1918/link-local
+  is rejected before any body byte is read.
+
 ## [2.16.0] - 2026-11-26
 
 ## [2.15.0] - 2026-10-24

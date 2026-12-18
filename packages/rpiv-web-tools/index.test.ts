@@ -2,14 +2,20 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { configPath } from "@juicesharp/rpiv-config";
 import { createMockCtx, createMockPi, stubFetch } from "@juicesharp/rpiv-test-utils";
-import { beforeEach, describe, expect, it, type vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import registerWebTools from "./index.ts";
+import * as providers from "./providers/index.ts";
 import {
 	clearCloneCache,
 	configureSearxng,
+	createSearchProvider,
+	ExaProvider,
+	GitHubInterceptor,
+	PROVIDERS,
 	SEARXNG_DEFAULT_URL,
 	SEARXNG_PROVIDER_META,
 	SearxngProvider,
+	ZaiProvider,
 } from "./providers/index.ts";
 
 const CONFIG_PATH = configPath("rpiv-web-tools");
@@ -36,6 +42,9 @@ beforeEach(() => {
 	delete process.env.JINA_API_KEY;
 	delete process.env.FIRECRAWL_API_KEY;
 	delete process.env.PERPLEXITY_API_KEY;
+	delete process.env.ZAI_API_KEY;
+	delete process.env.ZAI_CN_API_KEY;
+	delete process.env.ZHIPUAI_API_KEY;
 	delete process.env.SEARXNG_API_KEY;
 	delete process.env.SEARXNG_URL;
 	delete process.env.OLLAMA_API_KEY;
@@ -66,7 +75,26 @@ describe("registerWebTools — registration", () => {
 	});
 });
 
-const PROVIDER_MATRIX = [
+// Label→RegExp interpolations in the non-2xx assertions below go through
+// escapeRegExp: "Z.AI (GLM)" contains parentheses that raw interpolation would
+// turn into capture groups. Rows without a label fall back to capitalize(name).
+function escapeRegExp(s: string): string {
+	return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function capitalize(name: string): string {
+	return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+const PROVIDER_MATRIX: ReadonlyArray<{
+	provider: string;
+	envVar: string;
+	urlMatcher: (u: string) => boolean;
+	buildResponse: () => string;
+	emptyResponse: () => string;
+	authHeader: string | null;
+	label?: string;
+}> = [
 	{
 		provider: "brave",
 		envVar: "BRAVE_SEARCH_API_KEY",
@@ -76,7 +104,7 @@ const PROVIDER_MATRIX = [
 				web: { results: [{ title: "T", url: "https://x", description: "snip" }] },
 			}),
 		emptyResponse: () => JSON.stringify({ web: { results: [] } }),
-		authHeader: "X-Subscription-Token" as string | null,
+		authHeader: "X-Subscription-Token",
 	},
 	{
 		provider: "tavily",
@@ -92,7 +120,7 @@ const PROVIDER_MATRIX = [
 		urlMatcher: (u: string) => u.includes("google.serper.dev"),
 		buildResponse: () => JSON.stringify({ organic: [{ title: "T", link: "https://x", snippet: "snip" }] }),
 		emptyResponse: () => JSON.stringify({ organic: [] }),
-		authHeader: "X-API-KEY" as string | null,
+		authHeader: "X-API-KEY",
 	},
 	{
 		provider: "exa",
@@ -100,7 +128,7 @@ const PROVIDER_MATRIX = [
 		urlMatcher: (u: string) => u.includes("api.exa.ai"),
 		buildResponse: () => JSON.stringify({ results: [{ title: "T", url: "https://x", text: "snip" }] }),
 		emptyResponse: () => JSON.stringify({ results: [] }),
-		authHeader: "x-api-key" as string | null,
+		authHeader: "x-api-key",
 	},
 	{
 		provider: "jina",
@@ -113,7 +141,7 @@ const PROVIDER_MATRIX = [
 				data: [{ title: "T", url: "https://x", description: "snip" }],
 			}),
 		emptyResponse: () => JSON.stringify({ code: 200, status: 20000, data: [] }),
-		authHeader: "Authorization" as string | null,
+		authHeader: "Authorization",
 	},
 	{
 		provider: "firecrawl",
@@ -125,7 +153,7 @@ const PROVIDER_MATRIX = [
 				data: [{ title: "T", url: "https://x", description: "snip" }],
 			}),
 		emptyResponse: () => JSON.stringify({ success: true, data: [] }),
-		authHeader: "Authorization" as string | null,
+		authHeader: "Authorization",
 	},
 	{
 		provider: "perplexity",
@@ -133,13 +161,41 @@ const PROVIDER_MATRIX = [
 		urlMatcher: (u: string) => u.includes("api.perplexity.ai"),
 		buildResponse: () => JSON.stringify({ results: [{ title: "T", url: "https://x", snippet: "snip" }] }),
 		emptyResponse: () => JSON.stringify({ results: [] }),
-		authHeader: "Authorization" as string | null,
+		authHeader: "Authorization",
 	},
-] as const;
+	{
+		provider: "zai",
+		envVar: "ZAI_API_KEY",
+		urlMatcher: (u) => u.includes("api.z.ai/api/paas/v4/web_search"),
+		buildResponse: () =>
+			JSON.stringify({
+				id: "search-1",
+				created: 1700000000,
+				search_result: [{ title: "T", link: "https://x", content: "snip" }],
+			}),
+		emptyResponse: () => JSON.stringify({ id: "search-1", created: 1700000000, search_result: [] }),
+		authHeader: "Authorization",
+		label: "Z.AI (GLM)",
+	},
+	{
+		provider: "zai-cn",
+		envVar: "ZAI_CN_API_KEY",
+		urlMatcher: (u) => u.includes("open.bigmodel.cn/api/paas/v4/web_search"),
+		buildResponse: () =>
+			JSON.stringify({
+				id: "search-cn-1",
+				created: 1700000000,
+				search_result: [{ title: "T", link: "https://x", content: "snip" }],
+			}),
+		emptyResponse: () => JSON.stringify({ id: "search-cn-1", created: 1700000000, search_result: [] }),
+		authHeader: "Authorization",
+		label: "Z.AI (GLM, CN)",
+	},
+];
 
 describe.each(PROVIDER_MATRIX)(
 	"web_search.execute — $provider",
-	({ provider, envVar, urlMatcher, buildResponse, emptyResponse, authHeader }) => {
+	({ provider, envVar, urlMatcher, buildResponse, emptyResponse, authHeader, label: matrixLabel }) => {
 		it(`uses env key for ${provider}`, async () => {
 			process.env[envVar] = "env-key";
 			writeConfig({ provider });
@@ -163,11 +219,7 @@ describe.each(PROVIDER_MATRIX)(
 			if (authHeader) {
 				const headers = stub.calls[0].init?.headers as Record<string, string>;
 				const headerVal = headers[authHeader];
-				if (provider === "jina" || provider === "firecrawl" || provider === "perplexity") {
-					expect(headerVal).toBe("Bearer env-key");
-				} else {
-					expect(headerVal).toBe("env-key");
-				}
+				expect(headerVal).toBe(authHeader === "Authorization" ? "Bearer env-key" : "env-key");
 			} else {
 				const body = JSON.parse(stub.calls[0].init?.body as string);
 				expect(body.api_key).toBe("env-key");
@@ -189,11 +241,7 @@ describe.each(PROVIDER_MATRIX)(
 			if (authHeader) {
 				const headers = stub.calls[0].init?.headers as Record<string, string>;
 				const headerVal = headers[authHeader];
-				if (provider === "jina" || provider === "firecrawl" || provider === "perplexity") {
-					expect(headerVal).toBe("Bearer config-key");
-				} else {
-					expect(headerVal).toBe("config-key");
-				}
+				expect(headerVal).toBe(authHeader === "Authorization" ? "Bearer config-key" : "config-key");
 			} else {
 				const body = JSON.parse(stub.calls[0].init?.body as string);
 				expect(body.api_key).toBe("config-key");
@@ -227,7 +275,7 @@ describe.each(PROVIDER_MATRIX)(
 		});
 
 		it(`wraps non-2xx as '${provider} Search API error (status)'`, async () => {
-			const label = provider.charAt(0).toUpperCase() + provider.slice(1);
+			const label = matrixLabel ?? capitalize(provider);
 			process.env[envVar] = "k";
 			writeConfig({ provider });
 			stubFetch([
@@ -241,7 +289,7 @@ describe.each(PROVIDER_MATRIX)(
 				captured.tools
 					.get("web_search")
 					?.execute?.("tc", { query: "x" }, undefined as never, undefined as never, createMockCtx()),
-			).rejects.toThrow(new RegExp(`${label} Search API error \\(429\\)`));
+			).rejects.toThrow(new RegExp(`${escapeRegExp(label)} Search API error \\(429\\)`));
 		});
 	},
 );
@@ -437,6 +485,40 @@ describe("web_fetch.execute — happy path", () => {
 		).rejects.toThrow(/Unsupported content type/);
 	});
 
+	// HTTP content-type values are case-insensitive per spec — a capitalized
+	// prefix must reject exactly like the lowercase form.
+	it("throws on a capitalized binary content-type — deny-list matching is case-insensitive", async () => {
+		stubFetch([
+			{
+				match: () => true,
+				response: () => new Response("binary", { status: 200, headers: { "content-type": "Image/JPEG" } }),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		await expect(
+			captured.tools
+				.get("web_fetch")
+				?.execute?.("tc", { url: "https://x.com" }, undefined as never, undefined as never, createMockCtx()),
+		).rejects.toThrow(/Unsupported content type: Image\/JPEG/);
+	});
+
+	it("passes a header-less response — deny-list only, absence is not rejection", async () => {
+		stubFetch([
+			{
+				match: () => true,
+				// Blob with empty type stops Response from auto-deriving a content-type,
+				// so the response is genuinely header-less — the `?? ""` normalization at
+				// the post-dispatch guard is what this pin exercises.
+				response: () => new Response(new Blob(["<p>no header</p>"], { type: "" }), { status: 200 }),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		const r = await captured.tools
+			.get("web_fetch")
+			?.execute?.("tc", { url: "https://x.com" }, undefined as never, undefined as never, createMockCtx());
+		expect(r?.content[0]).toMatchObject({ text: expect.stringContaining("no header") });
+	});
+
 	it("returns raw=true untouched", async () => {
 		stubFetch([
 			{
@@ -555,8 +637,8 @@ describe("web_fetch.execute — happy path", () => {
 
 // Extraction providers — those with native fetch endpoints. Each entry drives
 // the per-provider error-path assertions below: no-key throw + labeled non-2xx.
-// Search-only providers (Brave/Serper/SearXNG) no longer have their own fetch()
-// after the role split; their fallback path is asserted once in the
+// Search-only providers (implementing `SearchProvider` only) have no `fetch()`;
+// their fallback path is asserted once in the
 // "search-only providers fall back to generic HTML fetch" block.
 const FETCH_ERROR_MATRIX: ReadonlyArray<{
 	provider: string;
@@ -583,6 +665,12 @@ const FETCH_ERROR_MATRIX: ReadonlyArray<{
 		envVar: "YOUCOM_API_KEY",
 		fetchUrlMatcher: (u) => u.includes("ydc-index.io/v1/contents"),
 		label: "You.com",
+	},
+	{
+		provider: "zai",
+		envVar: "ZAI_API_KEY",
+		fetchUrlMatcher: (u) => u.includes("/paas/v4/reader"),
+		label: "Z.AI (GLM)",
 	},
 ];
 
@@ -625,19 +713,689 @@ describe.each(FETCH_ERROR_MATRIX)(
 						undefined as never,
 						createMockCtx(),
 					),
-			).rejects.toThrow(new RegExp(`${label} Fetch API error \\(429\\)`));
+			).rejects.toThrow(new RegExp(`${escapeRegExp(label)} Fetch API error \\(429\\)`));
 		});
 	},
 );
 
-// Brave/Serper/SearXNG are SearchProvider-only after the role split: the
-// orchestrator falls through to `fetchViaGenericHtml`. The dispatch is
-// provider-agnostic — one assertion per behavior is enough.
+// Z.AI's GLM endpoints share one wire contract across regions: web_search
+// takes { search_engine, search_query, count }, the reader takes
+// { url, return_format, retain_images }. The matrix rows above pin only the
+// envelope; these pin the request bodies + result mapping end-to-end.
+describe("zai wire contract (GLM shared client)", () => {
+	it("search POSTs the search-prime body to /paas/v4/web_search", async () => {
+		process.env.ZAI_API_KEY = "k";
+		writeConfig({ provider: "zai" });
+		const stub = stubFetch([
+			{
+				match: (u) => u.includes("api.z.ai/api/paas/v4/web_search"),
+				response: () =>
+					new Response(
+						JSON.stringify({
+							id: "search-1",
+							created: 1700000000,
+							search_result: [{ title: "T", link: "https://x", content: "snip" }],
+						}),
+						{ status: 200 },
+					),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		const r = await captured.tools
+			.get("web_search")
+			?.execute?.("tc", { query: "hello", max_results: 3 }, undefined as never, undefined as never, createMockCtx());
+		const call = stub.calls[0];
+		expect(call.init?.method).toBe("POST");
+		const body = JSON.parse(call.init?.body as string);
+		expect(body).toEqual({ search_engine: "search-prime", search_query: "hello", count: 3 });
+		expect((r!.details as { results: Array<{ title: string; url: string; snippet: string }> }).results).toEqual([
+			{ title: "T", url: "https://x", snippet: "snip" },
+		]);
+	});
+
+	// Body pins for BOTH GLM markets. zai's body was already covered end-to-end
+	// by the `it` above (which alone carries details.results mapping); zai-cn's
+	// search_pro body had zero assertions. Row isolation is guaranteed by the
+	// file-level beforeEach wiping ZAI_API_KEY/ZAI_CN_API_KEY + the config file.
+	describe.each([
+		{ provider: "zai", envVar: "ZAI_API_KEY", engine: "search-prime", host: "api.z.ai" },
+		{ provider: "zai-cn", envVar: "ZAI_CN_API_KEY", engine: "search_pro", host: "open.bigmodel.cn" },
+	])("search POST body pin — $provider", ({ provider, envVar, engine, host }) => {
+		it("POSTs { search_engine, search_query, count } to the market's web_search endpoint", async () => {
+			process.env[envVar] = "k";
+			writeConfig({ provider });
+			const stub = stubFetch([
+				{
+					match: (u) => u.includes(`${host}/api/paas/v4/web_search`),
+					response: () =>
+						new Response(
+							JSON.stringify({
+								id: "search-1",
+								created: 1700000000,
+								search_result: [{ title: "T", link: "https://x", content: "snip" }],
+							}),
+							{ status: 200 },
+						),
+				},
+			]);
+			const { captured } = registerAndCapture();
+			await captured.tools
+				.get("web_search")
+				?.execute?.(
+					"tc",
+					{ query: "hello", max_results: 3 },
+					undefined as never,
+					undefined as never,
+					createMockCtx(),
+				);
+			const call = stub.calls[0];
+			expect(call.init?.method).toBe("POST");
+			const body = JSON.parse(call.init?.body as string);
+			expect(body).toEqual({ search_engine: engine, search_query: "hello", count: 3 });
+		});
+	});
+
+	// Strict envelope: a 200 whose payload lacks a search_result array is an
+	// API contract break, not an empty result set. The throw names the defect
+	// deterministically — no status echo (res.ok already passed) and no payload
+	// re-serialization.
+	it.each([
+		{ provider: "zai", envVar: "ZAI_API_KEY", host: "api.z.ai", label: "Z\\.AI \\(GLM\\)" },
+		{ provider: "zai-cn", envVar: "ZAI_CN_API_KEY", host: "open.bigmodel.cn", label: "Z\\.AI \\(GLM, CN\\)" },
+	])("search throws on a 200 with no search_result key — $provider", async ({ provider, envVar, host, label }) => {
+		process.env[envVar] = "k";
+		writeConfig({ provider });
+		stubFetch([
+			{
+				match: (u) => u.includes(`${host}/api/paas/v4/web_search`),
+				response: () => new Response(JSON.stringify({ id: "search-1", created: 1700000000 }), { status: 200 }),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		await expect(
+			captured.tools
+				.get("web_search")
+				?.execute?.(
+					"tc",
+					{ query: "hello", max_results: 3 },
+					undefined as never,
+					undefined as never,
+					createMockCtx(),
+				),
+		).rejects.toThrow(
+			new RegExp(`${label} Search API error: unexpected search_result shape \\(expected an array\\)`),
+		);
+	});
+
+	it("search throws on a non-array search_result (shape drift)", async () => {
+		process.env.ZAI_API_KEY = "k";
+		writeConfig({ provider: "zai" });
+		stubFetch([
+			{
+				match: (u) => u.includes("api.z.ai/api/paas/v4/web_search"),
+				response: () =>
+					new Response(JSON.stringify({ id: "drift", search_result: { 0: "shape-drift" } }), { status: 200 }),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		await expect(
+			captured.tools
+				.get("web_search")
+				?.execute?.(
+					"tc",
+					{ query: "hello", max_results: 3 },
+					undefined as never,
+					undefined as never,
+					createMockCtx(),
+				),
+		).rejects.toThrow(/Z\.AI \(GLM\) Search API error: unexpected search_result shape/);
+	});
+
+	// A valid array can still carry malformed rows after vendor shape drift —
+	// a bare TypeError from the row deref must never bypass the labeled
+	// strict-envelope error.
+	it("search throws the labeled row-shape error on a valid array with null rows", async () => {
+		process.env.ZAI_API_KEY = "k";
+		writeConfig({ provider: "zai" });
+		stubFetch([
+			{
+				match: (u) => u.includes("api.z.ai/api/paas/v4/web_search"),
+				response: () =>
+					new Response(JSON.stringify({ id: "drift", search_result: [null, { title: "ok" }] }), { status: 200 }),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		await expect(
+			captured.tools
+				.get("web_search")
+				?.execute?.(
+					"tc",
+					{ query: "hello", max_results: 3 },
+					undefined as never,
+					undefined as never,
+					createMockCtx(),
+				),
+		).rejects.toThrow(/Z\.AI \(GLM\) Search API error: unexpected search_result row shape/);
+	});
+
+	it("search throws the labeled row-shape error on non-string row fields", async () => {
+		process.env.ZAI_API_KEY = "k";
+		writeConfig({ provider: "zai" });
+		stubFetch([
+			{
+				match: (u) => u.includes("api.z.ai/api/paas/v4/web_search"),
+				response: () =>
+					new Response(JSON.stringify({ search_result: [{ title: "ok", link: "https://x", content: 42 }] }), {
+						status: 200,
+					}),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		await expect(
+			captured.tools
+				.get("web_search")
+				?.execute?.(
+					"tc",
+					{ query: "hello", max_results: 3 },
+					undefined as never,
+					undefined as never,
+					createMockCtx(),
+				),
+		).rejects.toThrow(
+			/Z\.AI \(GLM\) Search API error: unexpected search_result row shape \(expected string title\/link\/content\)/,
+		);
+	});
+
+	it("search throws the labeled body-shape error on a non-JSON 200", async () => {
+		process.env.ZAI_API_KEY = "k";
+		writeConfig({ provider: "zai" });
+		stubFetch([
+			{
+				match: (u) => u.includes("api.z.ai/api/paas/v4/web_search"),
+				response: () => new Response("<html>gateway says hi</html>", { status: 200 }),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		await expect(
+			captured.tools
+				.get("web_search")
+				?.execute?.(
+					"tc",
+					{ query: "hello", max_results: 3 },
+					undefined as never,
+					undefined as never,
+					createMockCtx(),
+				),
+		).rejects.toThrow(/Z\.AI \(GLM\) Search API error: unexpected response body \(expected JSON\)/);
+	});
+
+	it("coerces a link-less result row instead of filtering", async () => {
+		process.env.ZAI_API_KEY = "k";
+		writeConfig({ provider: "zai" });
+		stubFetch([
+			{
+				match: (u) => u.includes("api.z.ai/api/paas/v4/web_search"),
+				response: () =>
+					new Response(JSON.stringify({ search_result: [{ title: "T", content: "snip" }] }), { status: 200 }),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		const r = await captured.tools
+			.get("web_search")
+			?.execute?.("tc", { query: "hello", max_results: 3 }, undefined as never, undefined as never, createMockCtx());
+		expect((r!.details as { results: Array<{ title: string; url: string; snippet: string }> }).results).toEqual([
+			{ title: "T", url: "", snippet: "snip" },
+		]);
+		expect((r!.details as { resultCount: number }).resultCount).toBe(1);
+		expect(r?.content[0]).toMatchObject({ text: expect.stringMatching(/1\. \*\*T\*\*\n {3}\n {3}snip/) });
+	});
+
+	// Producer-side payload budgets (exa.ts parity): the GLM wire carries no
+	// per-row/per-page size knob and the web_search envelope has no
+	// truncate-then-spill defense, so normalization bounds both paths here.
+	it("truncates oversized search snippets to the 300-char producer budget", async () => {
+		process.env.ZAI_API_KEY = "k";
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/web_search"),
+				response: () =>
+					new Response(
+						JSON.stringify({ search_result: [{ title: "T", link: "https://x", content: "s".repeat(1000) }] }),
+						{ status: 200 },
+					),
+			},
+		]);
+		const provider = new ZaiProvider("k");
+		const res = await provider.search("hello", 3);
+		expect(res.results[0]?.snippet).toHaveLength(300);
+	});
+
+	// bb5c10e7 de-payloaded the strict-envelope branch; the non-2xx branches of
+	// the same wire must not embed an arbitrarily large vendor body either.
+	it("bounds a huge non-2xx search body before embedding it in the error", async () => {
+		process.env.ZAI_API_KEY = "k";
+		writeConfig({ provider: "zai" });
+		stubFetch([
+			{
+				match: (u) => u.includes("api.z.ai/api/paas/v4/web_search"),
+				response: () => new Response("e".repeat(500_000), { status: 502 }),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		const err = await captured.tools
+			.get("web_search")
+			?.execute?.("tc", { query: "x" }, undefined as never, undefined as never, createMockCtx())
+			.catch((error: Error) => error);
+		expect((err as Error).message).toMatch(/^Z\.AI \(GLM\) Search API error \(502\): /);
+		expect((err as Error).message.length).toBeLessThan(3_000);
+		expect((err as Error).message.endsWith("...[error body truncated]")).toBe(true);
+	});
+
+	it("caps reader content at the 1M-char fetch budget", async () => {
+		process.env.ZAI_API_KEY = "k";
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/reader"),
+				response: () =>
+					new Response(JSON.stringify({ reader_result: { title: "T", content: "c".repeat(1_100_000) } }), {
+						status: 200,
+					}),
+			},
+		]);
+		const provider = new ZaiProvider("k");
+		const res = await provider.fetch("https://example.com", false);
+		// The slice fires, and the truncation marker must sit at the HEAD — the
+		// orchestrator's truncateHead keeps only the first ~50 KB inline, so a
+		// tail marker would be reachable only by reading the spill file to its
+		// end, and the "Full content saved to" footer would overpromise.
+		expect(res.text.startsWith("[Z.AI provider truncation: the GLM reader returned 1100000 characters")).toBe(true);
+		expect(res.text).toContain("absent from the full-output file.]");
+		// The marker is part of the 1M budget, not on top of it: the returned
+		// text is exactly the cap, marker included, and the tail is all body.
+		expect(res.text.length).toBe(1_000_000);
+		expect(res.text.endsWith("c")).toBe(true);
+		expect(res.text.endsWith("cc")).toBe(true);
+	});
+
+	it("reader throws the labeled body-shape error on a non-JSON 200", async () => {
+		process.env.ZAI_API_KEY = "k";
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/reader"),
+				response: () => new Response("<html>not json</html>", { status: 200 }),
+			},
+		]);
+		const provider = new ZaiProvider("k");
+		await expect(provider.fetch("https://example.com", false)).rejects.toThrow(
+			/Z\.AI \(GLM\) Fetch API error: unexpected response body \(expected JSON\)/,
+		);
+	});
+
+	it("reader throws the labeled no-content error on a non-string content field", async () => {
+		process.env.ZAI_API_KEY = "k";
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/reader"),
+				response: () =>
+					new Response(JSON.stringify({ reader_result: { title: "T", content: 42 } }), { status: 200 }),
+			},
+		]);
+		const provider = new ZaiProvider("k");
+		await expect(provider.fetch("https://example.com", false)).rejects.toThrow(
+			/Z\.AI \(GLM\) Fetch API error: no content returned/,
+		);
+	});
+
+	// A literal `null` 2xx body is valid JSON; before the guard it dereferenced
+	// to a bare TypeError ("Cannot read properties of null"), which is exactly
+	// the leak the strict-envelope contract says never happens.
+	it.each([
+		{ provider: "zai", envVar: "ZAI_API_KEY", host: "api.z.ai", label: "Z\\.AI \\(GLM\\)" },
+		{ provider: "zai-cn", envVar: "ZAI_CN_API_KEY", host: "open.bigmodel.cn", label: "Z\\.AI \\(GLM, CN\\)" },
+	])(
+		"search throws the labeled shape error on a literal null 200 — $provider",
+		async ({ provider, envVar, host, label }) => {
+			process.env[envVar] = "k";
+			writeConfig({ provider });
+			stubFetch([
+				{
+					match: (u) => u.includes(`${host}/api/paas/v4/web_search`),
+					response: () => new Response("null", { status: 200 }),
+				},
+			]);
+			const { captured } = registerAndCapture();
+			await expect(
+				captured.tools
+					.get("web_search")
+					?.execute?.("tc", { query: "hello" }, undefined as never, undefined as never, createMockCtx()),
+			).rejects.toThrow(
+				new RegExp(`${label} Search API error: unexpected search_result shape \\(expected an array\\)`),
+			);
+		},
+	);
+
+	it("reader throws the labeled body-shape error on a literal null 200", async () => {
+		process.env.ZAI_API_KEY = "k";
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/reader"),
+				response: () => new Response("null", { status: 200 }),
+			},
+		]);
+		const provider = new ZaiProvider("k");
+		await expect(provider.fetch("https://example.com", false)).rejects.toThrow(
+			/Z\.AI \(GLM\) Fetch API error: unexpected response body shape \(expected an object\)/,
+		);
+	});
+
+	// A user cancel aborts the body read AFTER res.ok passed; the untyped catch
+	// used to relabel that AbortError as vendor shape drift, persisting a user
+	// action in the transcript as the vendor's defect.
+	it("propagates an AbortError raised during the 2xx body read instead of relabelling it", async () => {
+		process.env.ZAI_API_KEY = "k";
+		const abortError = new Error("The operation was aborted");
+		abortError.name = "AbortError";
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/web_search"),
+				response: () => {
+					const res = new Response("{", { status: 200 });
+					Object.defineProperty(res, "json", { value: () => Promise.reject(abortError) });
+					return res;
+				},
+			},
+		]);
+		const provider = new ZaiProvider("k");
+		const rejection = await provider.search("hello", 5).then(
+			() => undefined,
+			(e: unknown) => e,
+		);
+		expect(rejection).toBe(abortError);
+	});
+
+	it("still attaches the underlying parse failure as cause on a non-JSON 200", async () => {
+		process.env.ZAI_API_KEY = "k";
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/web_search"),
+				response: () => new Response("<html>not json</html>", { status: 200 }),
+			},
+		]);
+		const provider = new ZaiProvider("k");
+		const rejection = await provider.search("hello", 5).then(
+			() => undefined,
+			(e: unknown) => e,
+		);
+		expect(rejection).toBeInstanceOf(Error);
+		expect((rejection as Error).message).toMatch(/unexpected response body \(expected JSON\)/);
+		expect((rejection as { cause?: unknown }).cause).toBeInstanceOf(Error);
+	});
+
+	// Exact-budget boundaries: one char under the cap takes no marker; exactly
+	// at the cap takes none either; the marker only appears past it.
+	it("does not mark reader content at exactly the 1M-char budget", async () => {
+		process.env.ZAI_API_KEY = "k";
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/reader"),
+				response: () =>
+					new Response(JSON.stringify({ reader_result: { title: "T", content: "c".repeat(1_000_000) } }), {
+						status: 200,
+					}),
+			},
+		]);
+		const provider = new ZaiProvider("k");
+		const res = await provider.fetch("https://example.com", false);
+		expect(res.text).toBe("c".repeat(1_000_000));
+	});
+
+	it("does not truncate a non-2xx error body at exactly the 2k bound", async () => {
+		process.env.ZAI_API_KEY = "k";
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/web_search"),
+				response: () => new Response("e".repeat(2_000), { status: 500 }),
+			},
+		]);
+		const provider = new ZaiProvider("k");
+		const rejection = await provider.search("hello", 5).then(
+			() => undefined,
+			(e: unknown) => e as Error,
+		);
+		expect((rejection as Error).message).toContain("e".repeat(2_000));
+		expect((rejection as Error).message).not.toContain("[error body truncated]");
+	});
+
+	it("truncates a non-2xx error body one char past the 2k bound", async () => {
+		process.env.ZAI_API_KEY = "k";
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/web_search"),
+				response: () => new Response("e".repeat(2_001), { status: 500 }),
+			},
+		]);
+		const provider = new ZaiProvider("k");
+		await expect(provider.search("hello", 5)).rejects.toThrow(/e{2000}\.\.\.\[error body truncated\]/);
+	});
+
+	it("collapses a non-string reader title to undefined", async () => {
+		process.env.ZAI_API_KEY = "k";
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/reader"),
+				response: () =>
+					new Response(JSON.stringify({ reader_result: { title: { nested: true }, content: "body" } }), {
+						status: 200,
+					}),
+			},
+		]);
+		const provider = new ZaiProvider("k");
+		const res = await provider.fetch("https://example.com", false);
+		expect(res.title).toBeUndefined();
+		expect(res.text).toBe("body");
+	});
+
+	it("slices results to the clamped maxResults client-side", async () => {
+		process.env.ZAI_API_KEY = "k";
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/web_search"),
+				response: () =>
+					new Response(
+						JSON.stringify({
+							search_result: [1, 2, 3, 4, 5, 6, 7].map((n) => ({
+								title: `t${n}`,
+								link: `https://e/${n}`,
+								content: `c${n}`,
+							})),
+						}),
+						{ status: 200 },
+					),
+			},
+		]);
+		const provider = new ZaiProvider("k");
+		const res = await provider.search("hello", 3);
+		expect(res.results.map((r) => r.url)).toEqual(["https://e/1", "https://e/2", "https://e/3"]);
+	});
+
+	// The marker's whole point is inline visibility: through the orchestrator,
+	// truncateHead must keep it (head of the body) next to the "Full content
+	// saved to" footer, so the model learns of the drop without opening the file.
+	it("truncation marker survives the orchestrator's inline truncateHead window", async () => {
+		process.env.ZAI_API_KEY = "k";
+		writeConfig({ provider: "zai" });
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/reader"),
+				response: () =>
+					new Response(JSON.stringify({ reader_result: { title: "T", content: "c".repeat(1_100_000) } }), {
+						status: 200,
+					}),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		const r = await captured.tools
+			.get("web_fetch")
+			?.execute?.("tc", { url: "https://example.com" }, undefined as never, undefined as never, createMockCtx());
+		const first = r?.content[0];
+		const text = first && "text" in first ? first.text : "";
+		const markerAt = text.indexOf("[Z.AI provider truncation: the GLM reader returned 1100000 characters");
+		expect(markerAt).toBeGreaterThan(-1);
+		// Inline, ahead of the spill footer: the model learns that the provider
+		// dropped the tail before it is told where the "full" content lives.
+		// (truncateHead discards the oversized single-line body outright, so the
+		// marker is the only trace of the drop the inline result carries.)
+		expect(markerAt).toBeLessThan(text.indexOf("Full content saved to:"));
+	});
+
+	// The official zhipuai SDK documents ZHIPUAI_API_KEY as the default env var
+	// for these open.bigmodel.cn credentials; it resolves as the CN fallback.
+	it("accepts the zhipuai SDK's canonical ZHIPUAI_API_KEY as the CN fallback key", async () => {
+		process.env.ZHIPUAI_API_KEY = "zhipu-key";
+		writeConfig({ provider: "zai-cn" });
+		const stub = stubFetch([
+			{
+				match: (u) => u.includes("open.bigmodel.cn/api/paas/v4/web_search"),
+				response: () =>
+					new Response(JSON.stringify({ search_result: [{ title: "T", link: "https://x", content: "snip" }] }), {
+						status: 200,
+					}),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		await captured.tools
+			.get("web_search")
+			?.execute?.("tc", { query: "hello", max_results: 3 }, undefined as never, undefined as never, createMockCtx());
+		const headers = stub.calls[0].init?.headers as Record<string, string>;
+		expect(headers.Authorization).toBe("Bearer zhipu-key");
+	});
+
+	it("keeps ZAI_CN_API_KEY first when both CN env vars are set", async () => {
+		process.env.ZAI_CN_API_KEY = "cn-key";
+		process.env.ZHIPUAI_API_KEY = "zhipu-key";
+		writeConfig({ provider: "zai-cn" });
+		const stub = stubFetch([
+			{
+				match: (u) => u.includes("open.bigmodel.cn/api/paas/v4/web_search"),
+				response: () =>
+					new Response(JSON.stringify({ search_result: [{ title: "T", link: "https://x", content: "snip" }] }), {
+						status: 200,
+					}),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		await captured.tools
+			.get("web_search")
+			?.execute?.("tc", { query: "hello", max_results: 3 }, undefined as never, undefined as never, createMockCtx());
+		const headers = stub.calls[0].init?.headers as Record<string, string>;
+		expect(headers.Authorization).toBe("Bearer cn-key");
+	});
+
+	it("fetch POSTs the markdown reader body to /paas/v4/reader and maps content+title", async () => {
+		process.env.ZAI_API_KEY = "k";
+		writeConfig({ provider: "zai" });
+		const stub = stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/reader"),
+				response: () =>
+					new Response(JSON.stringify({ reader_result: { content: "# page body", title: "Page Title" } }), {
+						status: 200,
+					}),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		const r = await captured.tools
+			.get("web_fetch")
+			?.execute?.("tc", { url: "https://x.com" }, undefined as never, undefined as never, createMockCtx());
+		const body = JSON.parse(stub.calls[0].init?.body as string);
+		expect(body).toEqual({ url: "https://x.com", return_format: "markdown", retain_images: false });
+		expect(r?.content[0]).toMatchObject({ text: expect.stringContaining("page body") });
+		expect(r?.content[0]).toMatchObject({ text: expect.stringContaining("Page Title") });
+	});
+
+	it("fetch throws when the reader returns no content", async () => {
+		process.env.ZAI_API_KEY = "k";
+		writeConfig({ provider: "zai" });
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/reader"),
+				response: () => new Response(JSON.stringify({ reader_result: { title: "Empty" } }), { status: 200 }),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		await expect(
+			captured.tools
+				.get("web_fetch")
+				?.execute?.("tc", { url: "https://x.com" }, undefined as never, undefined as never, createMockCtx()),
+		).rejects.toThrow(/no content returned/);
+	});
+
+	it("bounds a huge non-2xx reader body before embedding it in the error", async () => {
+		process.env.ZAI_API_KEY = "k";
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/reader"),
+				response: () => new Response("e".repeat(500_000), { status: 502 }),
+			},
+		]);
+		const provider = new ZaiProvider("k");
+		await expect(provider.fetch("https://example.com", false)).rejects.toThrow(/\.\.\.\[error body truncated\]$/);
+	});
+
+	it("collapses an empty reader title to undefined (sibling-consistent with exa/youcom)", async () => {
+		process.env.ZAI_API_KEY = "k";
+		writeConfig({ provider: "zai" });
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/reader"),
+				response: () =>
+					new Response(JSON.stringify({ reader_result: { content: "# body", title: "" } }), { status: 200 }),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		const r = await captured.tools
+			.get("web_fetch")
+			?.execute?.("tc", { url: "https://x.com" }, undefined as never, undefined as never, createMockCtx());
+		expect((r!.details as { title?: string }).title).toBeUndefined();
+	});
+
+	it("ignores raw=true — vendor markdown body is never stripped", async () => {
+		process.env.ZAI_API_KEY = "k";
+		writeConfig({ provider: "zai" });
+		stubFetch([
+			{
+				match: (u) => u.includes("/paas/v4/reader"),
+				response: () =>
+					new Response(JSON.stringify({ reader_result: { content: "<p>vendor markdown</p>" } }), {
+						status: 200,
+					}),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		const r = await captured.tools
+			.get("web_fetch")
+			?.execute?.(
+				"tc",
+				{ url: "https://x.com", raw: true },
+				undefined as never,
+				undefined as never,
+				createMockCtx(),
+			);
+		// If raw=true had triggered htmlToText, the <p> tag would be gone.
+		expect(r?.content[0]).toMatchObject({ text: expect.stringContaining("<p>vendor markdown</p>") });
+	});
+});
+
+// Search-only providers (implement `SearchProvider` without a `fetch()`):
+// the orchestrator falls through to `fetchViaGenericHtml`. The dispatch is
+// provider-agnostic — one assertion per behavior is enough; the rows below
+// are the authoritative roster.
 describe.each([
 	{ provider: "brave", envVar: "BRAVE_SEARCH_API_KEY" },
 	{ provider: "serper", envVar: "SERPER_API_KEY" },
 	{ provider: "searxng", envVar: "SEARXNG_API_KEY" },
 	{ provider: "perplexity", envVar: "PERPLEXITY_API_KEY" },
+	{ provider: "zai-cn", envVar: "ZAI_CN_API_KEY" },
 ])("web_fetch.execute — $provider falls back to generic HTML", ({ provider, envVar }) => {
 	it("does not throw on missing key (raw HTTP doesn't authenticate to the target)", async () => {
 		writeConfig({ provider });
@@ -692,6 +1450,28 @@ describe("web_fetch.execute — provider fetch", () => {
 			?.execute?.("tc", { url: "https://example.com" }, undefined as never, undefined as never, createMockCtx());
 		expect(r?.content[0]).toMatchObject({ text: expect.stringContaining("My Page") });
 		expect(r?.content[0]).toMatchObject({ text: expect.stringContaining("Hello") });
+	});
+
+	it("brave fetch strips HTML for a mixed-case Text/HTML content type", async () => {
+		process.env.BRAVE_SEARCH_API_KEY = "k";
+		writeConfig({ provider: "brave" });
+		stubFetch([
+			{
+				match: (u) => u.includes("example.com"),
+				response: () =>
+					new Response("<html><head><title>My Page</title></head><body><p>Hello</p></body></html>", {
+						status: 200,
+						headers: { "content-type": "Text/HTML; charset=utf-8" },
+					}),
+			},
+		]);
+		const { captured } = registerAndCapture();
+		const r = await captured.tools
+			.get("web_fetch")
+			?.execute?.("tc", { url: "https://example.com" }, undefined as never, undefined as never, createMockCtx());
+		expect(r?.content[0]).toMatchObject({ text: expect.stringContaining("My Page") });
+		expect(r?.content[0]).toMatchObject({ text: expect.stringContaining("Hello") });
+		expect(r?.content[0]).toMatchObject({ text: expect.not.stringContaining("<p>") });
 	});
 
 	it("brave fetch returns raw HTML when raw=true", async () => {
@@ -893,11 +1673,63 @@ describe("web_fetch.execute — provider fetch", () => {
 		).rejects.toThrow(/scrape failed/);
 	});
 
+	// Pins the post-dispatch text guard in packages/rpiv-web-tools/web-tools.ts
+	// (between the three-way dispatch chain and the fetchResponse destructuring).
+	// Interceptor and native-fetch responses never pass through
+	// fetchViaGenericHtml's in-helper check, so a binary contentType from either
+	// tier must throw at the orchestrator. These are placement pins, not wire
+	// pins — no live tier-1/tier-2 path returns binary today, hence the
+	// prototype spies.
+	describe("web_fetch.execute — post-dispatch text guard", () => {
+		afterEach(() => {
+			vi.restoreAllMocks();
+		});
+
+		it("tier 2 — binary contentType from a full provider's native fetch rejects", async () => {
+			process.env.EXA_API_KEY = "k";
+			writeConfig({ provider: "exa" });
+			vi.spyOn(ExaProvider.prototype, "fetch").mockResolvedValue({
+				text: "binary payload",
+				contentType: "image/png",
+			});
+			const { captured } = registerAndCapture();
+			await expect(
+				captured.tools
+					.get("web_fetch")
+					?.execute?.("tc", { url: "https://x.com" }, undefined as never, undefined as never, createMockCtx()),
+			).rejects.toThrow(/Unsupported content type/);
+		});
+
+		it("tier 1 — binary contentType from the GitHub interceptor rejects", async () => {
+			process.env.BRAVE_SEARCH_API_KEY = "k";
+			writeConfig({ provider: "brave", interceptors: { github: true } });
+			vi.spyOn(GitHubInterceptor.prototype, "intercept").mockResolvedValue({
+				text: "binary payload",
+				contentType: "image/png",
+			});
+			const { pi, captured } = createMockPi();
+			registerWebTools(pi, { interceptors: { github: true } });
+			await expect(
+				captured.tools
+					.get("web_fetch")
+					?.execute?.(
+						"tc",
+						{ url: "https://github.com/owner/repo/blob/main/file.ts" },
+						undefined as never,
+						undefined as never,
+						createMockCtx(),
+					),
+			).rejects.toThrow(/Unsupported content type/);
+		});
+	});
+
 	it("extraction providers (jina) ignore raw and never strip vendor body", async () => {
-		// Contract: Jina/Firecrawl/Tavily/Exa always return what their extraction
+		// Contract: full providers (`SearchProvider & FetchProvider` — vendors
+		// with native extraction endpoints) always return what their extraction
 		// API gave us. raw=true must NOT trigger the htmlToText pipeline that
-		// Brave/Serper run. Stub a body containing literal HTML tags and assert
-		// they survive in the output (i.e. no stripping happened).
+		// the generic-HTML fallback runs for search-only providers. Stub a body
+		// containing literal HTML tags and assert they survive in the output
+		// (i.e. no stripping happened).
 		process.env.JINA_API_KEY = "k";
 		writeConfig({ provider: "jina" });
 		stubFetch([
@@ -920,9 +1752,10 @@ describe("web_fetch.execute — provider fetch", () => {
 		expect(r?.content[0]).toMatchObject({ text: expect.stringContaining("<p>vendor markdown</p>") });
 	});
 
-	// Branch coverage for Brave/Serper fetch(): the ?? "" content-type fallback,
-	// the "" -> undefined contentType collapse, and the undefined contentLength
-	// path when the response omits the header.
+	// Branch coverage for the generic-HTML fallback tier (fetchViaGenericHtml,
+	// which web_fetch reaches through its `"fetch" in provider` dispatch): the
+	// ?? "" content-type fallback, the "" -> undefined contentType collapse,
+	// and the undefined contentLength path when the response omits the header.
 	describe.each([
 		{ provider: "brave", envVar: "BRAVE_SEARCH_API_KEY" },
 		{ provider: "serper", envVar: "SERPER_API_KEY" },
@@ -1074,7 +1907,10 @@ describe("/web-tools command", () => {
 		expect(msg).toContain("(not set)");
 	});
 
-	it("two-step: select provider then enter key", async () => {
+	// The legacy top-level `apiKey` is Brave's. Saving ANOTHER provider used to
+	// delete it without migrating — the user switched to Tavily and silently lost
+	// their Brave key. Every save now carries it into apiKeys.brave.
+	it("two-step: select provider then enter key — migrates the legacy Brave key on any save", async () => {
 		writeConfig({ apiKey: "old", otherField: "keep" });
 		const { captured } = registerAndCapture();
 		const ctx = createMockCtx({ hasUI: true });
@@ -1084,7 +1920,7 @@ describe("/web-tools command", () => {
 		const saved = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
 		expect(saved).toEqual({
 			provider: "tavily",
-			apiKeys: { tavily: "tavily-key" },
+			apiKeys: { tavily: "tavily-key", brave: "old" },
 			otherField: "keep",
 		});
 		expect(saved.apiKey).toBeUndefined();
@@ -1138,6 +1974,105 @@ describe("/web-tools command", () => {
 		expect(saved.apiKeys.brave).toBe("brave-key");
 	});
 
+	it("empty input keeps an env-resolved key and persists the switch without writing a config key", async () => {
+		process.env.ZHIPUAI_API_KEY = "zhipu-secret-key";
+		writeConfig({ provider: "brave", apiKeys: { brave: "brave-key" } });
+		const { captured } = registerAndCapture();
+		const ctx = createMockCtx({ hasUI: true });
+		// The CN fallback env var marks zai-cn "(configured)"; Enter on the empty
+		// key input must persist the switch even though there is no config key
+		// to keep — the env key stays the resolved credential.
+		(ctx.ui.select as ReturnType<typeof vi.fn>).mockResolvedValueOnce("Z.AI (GLM, CN) (configured)");
+		(ctx.ui.input as ReturnType<typeof vi.fn>).mockResolvedValueOnce("");
+		await captured.commands.get("web-tools")?.handler("", ctx as never);
+		const saved = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+		expect(saved.provider).toBe("zai-cn");
+		expect(saved.apiKeys).toEqual({ brave: "brave-key" });
+		// The notify names WHICH variable resolved — a masked value alone cannot
+		// tell ZAI_CN_API_KEY from its ZHIPUAI_API_KEY fallback apart.
+		expect(ctx.ui.notify).toHaveBeenCalledWith(
+			expect.stringMatching(/using \S+ from the environment \(ZHIPUAI_API_KEY\)/),
+			"info",
+		);
+	});
+
+	// Regression for the env-key Enter path dropping the legacy Brave key: the
+	// pre-diff early return never reached the write, so the lazy migration was
+	// the only thing standing between a legacy config and credential loss.
+	it("env-key Enter migrates the legacy Brave key instead of dropping it", async () => {
+		process.env.ZAI_CN_API_KEY = "cn-key";
+		writeConfig({ apiKey: "brave-legacy" });
+		const { captured } = registerAndCapture();
+		const ctx = createMockCtx({ hasUI: true });
+		(ctx.ui.select as ReturnType<typeof vi.fn>).mockResolvedValueOnce("Z.AI (GLM, CN) (configured)");
+		(ctx.ui.input as ReturnType<typeof vi.fn>).mockResolvedValueOnce("");
+		await captured.commands.get("web-tools")?.handler("", ctx as never);
+		const saved = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+		expect(saved).toEqual({ provider: "zai-cn", apiKeys: { brave: "brave-legacy" } });
+		expect(saved.apiKey).toBeUndefined();
+	});
+
+	// The read side returns the env key before ever consulting apiKeys, so the
+	// prompt leads with it and says plainly that a typed key will not run.
+	it("prompt leads with the env var when both an env key and a config key exist", async () => {
+		process.env.ZAI_API_KEY = "zai-env-key";
+		writeConfig({ provider: "brave", apiKeys: { brave: "brave-key", zai: "zai-config-key" } });
+		const { captured } = registerAndCapture();
+		const ctx = createMockCtx({ hasUI: true });
+		(ctx.ui.select as ReturnType<typeof vi.fn>).mockResolvedValueOnce("Z.AI (GLM) (configured)");
+		(ctx.ui.input as ReturnType<typeof vi.fn>).mockResolvedValueOnce("");
+		await captured.commands.get("web-tools")?.handler("", ctx as never);
+		const inputPrompt = String((ctx.ui.input as ReturnType<typeof vi.fn>).mock.calls[0][1]);
+		expect(inputPrompt).toMatch(/^ZAI_API_KEY is set \(/);
+		expect(inputPrompt).toContain("takes priority at runtime");
+		expect(inputPrompt).not.toMatch(/keep current/);
+		expect(ctx.ui.notify).toHaveBeenCalledWith(
+			expect.stringMatching(/using \S+ from the environment \(ZAI_API_KEY\)/),
+			"info",
+		);
+	});
+
+	it("typing a key while an env key is set stores it but says the env key stays active", async () => {
+		process.env.ZAI_API_KEY = "zai-env-key";
+		writeConfig({ provider: "brave", apiKeys: { brave: "brave-key" } });
+		const { captured } = registerAndCapture();
+		const ctx = createMockCtx({ hasUI: true });
+		(ctx.ui.select as ReturnType<typeof vi.fn>).mockResolvedValueOnce("Z.AI (GLM) (configured)");
+		(ctx.ui.input as ReturnType<typeof vi.fn>).mockResolvedValueOnce("zai-typed-key");
+		await captured.commands.get("web-tools")?.handler("", ctx as never);
+		const saved = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+		expect(saved.apiKeys.zai).toBe("zai-typed-key");
+		expect(ctx.ui.notify).toHaveBeenCalledWith(
+			expect.stringMatching(
+				/Saved Z\.AI \(GLM\) API key to .*; ZAI_API_KEY \(\S+\) stays the active credential until it is unset/,
+			),
+			"info",
+		);
+	});
+
+	// The config is re-read right before the write: a key another session stored
+	// while this prompt was open must survive, not be clobbered by the stale
+	// snapshot taken before the awaits.
+	it("re-reads config before saving so a concurrent write is not clobbered", async () => {
+		process.env.ZAI_API_KEY = "zai-env-key";
+		writeConfig({ provider: "brave", apiKeys: { brave: "brave-key" } });
+		const { captured } = registerAndCapture();
+		const ctx = createMockCtx({ hasUI: true });
+		(ctx.ui.select as ReturnType<typeof vi.fn>).mockResolvedValueOnce("Z.AI (GLM) (configured)");
+		(ctx.ui.input as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+			// "Second session" saves while the prompt is open.
+			writeFileSync(
+				CONFIG_PATH,
+				JSON.stringify({ provider: "brave", apiKeys: { brave: "brave-key", exa: "exa-from-session-b" } }),
+			);
+			return "";
+		});
+		await captured.commands.get("web-tools")?.handler("", ctx as never);
+		const saved = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+		expect(saved.provider).toBe("zai");
+		expect(saved.apiKeys).toEqual({ brave: "brave-key", exa: "exa-from-session-b" });
+	});
+
 	it("migrates legacy apiKey to apiKeys on save", async () => {
 		writeConfig({ apiKey: "legacy-key", otherField: "keep" });
 		const { captured } = registerAndCapture();
@@ -1171,6 +2106,8 @@ describe("/web-tools command", () => {
 			"Jina",
 			"Firecrawl",
 			"Perplexity",
+			"Z.AI (GLM)",
+			"Z.AI (GLM, CN)",
 			"SearXNG",
 			"Ollama",
 		]);
@@ -1179,6 +2116,18 @@ describe("/web-tools command", () => {
 		const saved = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
 		expect(saved.provider).toBe("exa");
 		expect(saved.apiKeys.exa).toBe("new-exa-key");
+	});
+
+	it("resolves the CN picker label to the zai-cn provider (not zai)", async () => {
+		writeConfig({ provider: "exa", apiKeys: { exa: "exa-key" } });
+		const { captured } = registerAndCapture();
+		const ctx = createMockCtx({ hasUI: true });
+		(ctx.ui.select as ReturnType<typeof vi.fn>).mockResolvedValueOnce("Z.AI (GLM, CN)");
+		(ctx.ui.input as ReturnType<typeof vi.fn>).mockResolvedValueOnce("cn-key");
+		await captured.commands.get("web-tools")?.handler("", ctx as never);
+		const saved = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+		expect(saved.provider).toBe("zai-cn");
+		expect(saved.apiKeys).toEqual({ exa: "exa-key", "zai-cn": "cn-key" });
 	});
 
 	it("marks every provider with a saved key as (configured)", async () => {
@@ -1241,10 +2190,11 @@ describe("/web-tools command", () => {
 	});
 });
 
-// SearXNG is structurally unlike the six hosted providers: it is self-hosted
-// (needs a base URL), API key is optional (only for proxy-fronted instances),
-// and the JSON API exposes no `count` parameter. Kept out of PROVIDER_MATRIX
-// because the "throws when no key" assumption doesn't hold.
+// SearXNG is structurally unlike the hosted matrix providers above (fixed
+// vendor endpoints, key required): it is self-hosted (needs a base URL), API
+// key is optional (only for proxy-fronted instances), and the JSON API
+// exposes no `count` parameter. Kept out of PROVIDER_MATRIX because the
+// "throws when no key" assumption doesn't hold.
 describe("web_search.execute — searxng", () => {
 	const SEARXNG_OK_BODY = JSON.stringify({
 		results: [
@@ -2504,6 +3454,44 @@ describe("web_search provider schema tracks the configured providers (#204)", ()
 		(ctx.ui.select as ReturnType<typeof vi.fn>).mockResolvedValueOnce(undefined);
 		await captured.commands.get("web-tools")?.handler("", ctx as never);
 		expect(captured.tools.get("web_search")).toBe(before);
+	});
+});
+
+// ProviderMeta.roles is write-only by design — the orchestrator narrows on
+// "fetch" in provider (web-tools.ts:496). This invariant keeps the decorative
+// metadata honest: roles must equal structural capability for every registry
+// entry, so metadata drift fails CI instead of silently rotting.
+describe("PROVIDERS roles invariant — roles mirrors structural capability", () => {
+	it('every entry\'s roles equals ["search","fetch"] iff createSearchProvider(name) exposes fetch (5 search-only, 7 full)', () => {
+		expect(PROVIDERS).toHaveLength(12);
+		let searchOnly = 0;
+		let full = 0;
+		for (const meta of PROVIDERS) {
+			const provider = createSearchProvider(meta.name, { apiKey: "k" });
+			const structural = "fetch" in provider ? (["search", "fetch"] as const) : (["search"] as const);
+			expect(meta.roles).toEqual(structural);
+			if (structural.length === 2) full++;
+			else searchOnly++;
+		}
+		expect(searchOnly).toBe(5);
+		expect(full).toBe(7);
+	});
+
+	// The roles loop above only covers PROVIDERS entries, so a META exported
+	// from the barrel but omitted from the array would escape both this guard
+	// and the cover tile count while a factory arm could still dispatch it.
+	// Two-way membership closes that blind spot.
+	it("arrays every META the barrel exports (no exported-but-unarrayed blind spot)", () => {
+		const exportedMetas = Object.values(providers).filter(
+			(v): v is (typeof PROVIDERS)[number] =>
+				typeof v === "object" && v !== null && !Array.isArray(v) && "label" in v && "roles" in v,
+		);
+		for (const meta of exportedMetas) {
+			expect(PROVIDERS).toContain(meta);
+		}
+		for (const meta of PROVIDERS) {
+			expect(exportedMetas).toContain(meta);
+		}
 	});
 });
 

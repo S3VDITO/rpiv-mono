@@ -9,6 +9,7 @@ import { SERPER_PROVIDER_META } from "./serper.ts";
 import { TAVILY_PROVIDER_META } from "./tavily.ts";
 import type { ProviderMeta } from "./types.ts";
 import { YOUCOM_PROVIDER_META } from "./youcom.ts";
+import { ZAI_CN_PROVIDER_META, ZAI_PROVIDER_META } from "./zai.ts";
 
 export { BRAVE_API_KEY_ENV_VAR, BRAVE_PROVIDER_META, BraveProvider } from "./brave.ts";
 export { EXA_API_KEY_ENV_VAR, EXA_PROVIDER_META, ExaProvider } from "./exa.ts";
@@ -62,6 +63,15 @@ export type {
 	SearchResult,
 } from "./types.ts";
 export { YDC_API_KEY_ENV_VAR, YOUCOM_API_KEY_ENV_VAR, YOUCOM_PROVIDER_META, YouComProvider } from "./youcom.ts";
+export {
+	ZAI_API_KEY_ENV_VAR,
+	ZAI_CN_API_KEY_ENV_VAR,
+	ZAI_CN_FALLBACK_ENV_VAR,
+	ZAI_CN_PROVIDER_META,
+	ZAI_PROVIDER_META,
+	ZaiCnProvider,
+	ZaiProvider,
+} from "./zai.ts";
 
 // Typed as readonly ProviderMeta[] (not `as const`) so iterators can access
 // the optional META fields (baseUrlEnvVar, defaultBaseUrl, configure) without
@@ -76,6 +86,8 @@ export const PROVIDERS: readonly ProviderMeta[] = [
 	JINA_PROVIDER_META,
 	FIRECRAWL_PROVIDER_META,
 	PERPLEXITY_PROVIDER_META,
+	ZAI_PROVIDER_META,
+	ZAI_CN_PROVIDER_META,
 	SEARXNG_PROVIDER_META,
 	OLLAMA_PROVIDER_META,
 ];

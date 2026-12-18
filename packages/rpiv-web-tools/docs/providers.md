@@ -1,10 +1,10 @@
 # Providers and credential resolution
 
-The ten search backends `rpiv-web-tools` ships with, what each one needs, and the
+The twelve search backends `rpiv-web-tools` ships with, what each one needs, and the
 exact order in which the active provider, its API key, and its base URL are
 resolved.
 
-## The ten providers
+## The twelve providers
 
 One is active at a time. Switching backends never discards the other backends'
 keys — they are stored per provider under `apiKeys.<name>`.
@@ -19,8 +19,18 @@ keys — they are stored per provider under `apiKeys.<name>`.
 | Jina | `jina` | `JINA_API_KEY` | [jina.ai/reader](https://jina.ai/reader) | native extraction (markdown) |
 | Firecrawl | `firecrawl` | `FIRECRAWL_API_KEY` | [firecrawl.dev](https://firecrawl.dev) | native extraction (markdown) |
 | Perplexity | `perplexity` | `PERPLEXITY_API_KEY` | [docs.perplexity.ai](https://docs.perplexity.ai/) | built-in HTTP → text, honours `raw` |
+| Z.AI (GLM) | `zai` | `ZAI_API_KEY` | [chat.z.ai](https://chat.z.ai) | native extraction (markdown) |
+| Z.AI (GLM, CN) | `zai-cn` | `ZAI_CN_API_KEY` (or `ZHIPUAI_API_KEY`) | [bigmodel.cn](https://bigmodel.cn) | built-in HTTP → text, honours `raw` |
 | SearXNG | `searxng` | `SEARXNG_API_KEY` (optional) | self-hosted — see [self-hosted.md](self-hosted.md) | built-in HTTP → text, honours `raw` |
 | Ollama | `ollama` | `OLLAMA_API_KEY` (optional locally) | local or [ollama.com](https://ollama.com) | native extraction |
+
+The two Z.AI backends are market-bound and their keys do not interchange: the
+global `zai` provider takes a pay-as-you-go key from
+[chat.z.ai](https://chat.z.ai) and talks to `api.z.ai`, while the China-market
+`zai-cn` provider takes a key from [bigmodel.cn](https://bigmodel.cn) and talks
+to `open.bigmodel.cn`. A key from the other market — including Z.AI Coding-Plan
+keys, which are not entitled for these search endpoints — fails with an
+authentication error.
 
 SearXNG and Ollama also take a base URL (`SEARXNG_URL`, `OLLAMA_HOST`) because
 they talk to an instance you control. Both are covered in
@@ -31,7 +41,7 @@ they talk to an instance you control. Both are covered in
 Four tiers, first match wins:
 
 1. **The `provider` parameter on a single `web_search` call.** Validated against
-   the ten known names; an unknown name throws. When present, tiers 2–4 are not
+   the twelve known names; an unknown name throws. When present, tiers 2–4 are not
    consulted at all.
 2. **`WEB_SEARCH_PROVIDER`** environment variable. Trimmed; a whitespace-only
    value counts as unset. Validated *only when it is the resolving tier*, so a
@@ -49,7 +59,7 @@ plus the active provider.
 An unknown name at tier 1 or tier 2 throws:
 
 ```
-Unknown web_search provider: "bravo". Valid providers: brave, tavily, serper, exa, youcom, jina, firecrawl, perplexity, searxng, ollama.
+Unknown web_search provider: "bravo". Valid providers: brave, tavily, serper, exa, youcom, jina, firecrawl, perplexity, zai, zai-cn, searxng, ollama.
 ```
 
 Tiers 3 and 4 are not validated at resolution time — a typo in the config file
@@ -63,9 +73,10 @@ first match wins:
 
 1. **The provider's own environment variable** (`BRAVE_SEARCH_API_KEY`,
    `TAVILY_API_KEY`, `SERPER_API_KEY`, `EXA_API_KEY`, `YOUCOM_API_KEY`,
-   `JINA_API_KEY`, `FIRECRAWL_API_KEY`, `PERPLEXITY_API_KEY`,
-   `SEARXNG_API_KEY`, `OLLAMA_API_KEY`). You.com also reads `YDC_API_KEY`
-   when `YOUCOM_API_KEY` is unset.
+   `JINA_API_KEY`, `FIRECRAWL_API_KEY`, `PERPLEXITY_API_KEY`, `ZAI_API_KEY`,
+   `ZAI_CN_API_KEY`, `SEARXNG_API_KEY`, `OLLAMA_API_KEY`). You.com also reads
+   `YDC_API_KEY` when `YOUCOM_API_KEY` is unset, and `zai-cn` reads
+   `ZHIPUAI_API_KEY` when `ZAI_CN_API_KEY` is unset.
 2. **`apiKeys.<provider>`** in the config file.
 3. **Legacy top-level `apiKey`**, Brave only. It is auto-migrated into
    `apiKeys.brave` and deleted from the file on the next `/web-tools` save.
